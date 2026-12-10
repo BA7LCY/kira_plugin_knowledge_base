@@ -1,0 +1,16 @@
+aiofiles>=25.1.0
+aiohttp>=3.9
+aiosqlite>=0.21.0
+beautifulsoup4>=4.12
+chardet~=5.1.0
+faiss-cpu>=1.14.3
+jieba>=0.42.1
+markitdown-no-magika[docx,xls,xlsx]>=0.1.2
+numpy>=1.26
+pillow>=11.2.1
+pypdf>=6.1.1
+rank-bm25>=0.2.2
+sqlalchemy[asyncio]>=2.0.41
+sqlmodel>=0.0.24
+fastapi>=0.115
+python-multipart>=0.0.20

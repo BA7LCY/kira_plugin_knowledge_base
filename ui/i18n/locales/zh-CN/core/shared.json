@@ -1,0 +1,16 @@
+{
+  "knowledgeBaseSelector": {
+    "notSelected": "未选择",
+    "buttonText": "选择知识库...",
+    "dialogTitle": "选择知识库",
+    "loading": "加载中...",
+    "noKnowledgeBases": "暂无知识库",
+    "createKnowledgeBase": "创建知识库",
+    "selectedCount": "已选择 {count} 个知识库",
+    "confirmSelection": "确认选择",
+    "cancelSelection": "取消",
+    "noDescription": "无描述",
+    "documentCount": "{count} 个文档",
+    "chunkCount": "{count} 个块"
+  }
+}

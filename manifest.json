@@ -1,0 +1,14 @@
+{
+  "plugin_id": "kira_plugin_knowledge_base",
+  "display_name": "知识库",
+  "icon": "icon.png",
+  "version": "1.0.0",
+  "repo": "https://github.com/BA7LCY/kira_plugin_knowledge_base",
+  "author": "BA7LCY",
+  "description": " 基于 AstrBot 自带知识库的移植修改版",
+  "core_version": ">=3.4.0",
+  "tags": [
+    "knowledge",
+    "rag"
+  ]
+}
