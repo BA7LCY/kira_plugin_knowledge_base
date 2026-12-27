@@ -25,7 +25,10 @@ def test_dashboard_contract(tmp_path):
             },
         )
         path = "/knowledge-bases/" + kb["kb_id"]
-        assert call("GET", "/knowledge-bases")["total"] == 1
+        listed = call("GET", "/knowledge-bases")
+        assert listed["total"] == 1
+        assert isinstance(listed["items"][0]["size_bytes"], int)
+        assert listed["items"][0]["size_bytes"] >= 0
         job = call(
             "POST",
             path + "/documents",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import traceback
 import uuid
@@ -18,7 +19,12 @@ from ..engine.knowledge_base.import_budget import (
     ImportBusyError, ImportLimitError, MAX_CHUNKS, MAX_CHUNK_BYTES, MAX_IMPORT_DOCUMENTS,
     MAX_IMPORT_JOBS, MAX_TERMINAL_TASKS, MAX_UPLOAD_BYTES, TERMINAL_TASK_SECONDS, utf8_size,
 )
-from ..engine.ports import logger, EmbeddingProvider, RerankProvider
+from ..engine.ports import (
+    EmbeddingProvider,
+    KnowledgeBaseUploadError,
+    RerankProvider,
+    logger,
+)
 from ..engine.knowledge_base.parsers.url_parser import URLImportError, normalize_public_url
 from .upload import UploadTooLargeError
 from .visualization import generate_tsne_visualization
@@ -26,6 +32,29 @@ from .visualization import generate_tsne_visualization
 
 class KnowledgeBaseServiceError(Exception):
     pass
+
+
+def _directory_size(root: Path) -> int | None:
+    """统计目录内文件总字节，跳过符号链接；无法完整统计时返回 None。"""
+    total = 0
+    pending = [root]
+    try:
+        while pending:
+            current = pending.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    is_junction = getattr(entry, "is_junction", None)
+                    if is_junction is not None and is_junction():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
+    except OSError:
+        return None
+    return total
 
 
 def _requires_import_slot(method):
@@ -438,6 +467,9 @@ class KnowledgeBaseService:
             kb_helper = await kb_manager.get_kb(kb.kb_id)
             if kb_helper and kb_helper.init_error:
                 kb_dict["init_error"] = kb_helper.init_error
+            kb_dict["size_bytes"] = None
+            if kb_helper is not None:
+                kb_dict["size_bytes"] = await asyncio.to_thread(_directory_size, kb_helper.kb_dir)
             kb_list.append(kb_dict)
 
         return {"items": kb_list, "page": page, "page_size": page_size, "total": total}
@@ -958,6 +990,7 @@ class KnowledgeBaseService:
             kb_names=kb_names,
             top_k_fusion=payload.get("top_k_fusion", 20),
             top_m_final=top_k,
+            dense_weight=payload.get("dense_weight", 0.9),
         )
         result_list = results["results"] if results else []
         response_data = {
@@ -1066,7 +1099,7 @@ class KnowledgeBaseService:
                     "failed_count": 0,
                 },
             )
-        except URLImportError as exc:
+        except (URLImportError, KnowledgeBaseUploadError) as exc:
             logger.error(f"网页导入任务 {task_id} 失败：{exc}")
             self.set_task_result(task_id, "failed", error=str(exc))
         except Exception as exc:

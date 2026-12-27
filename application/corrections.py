@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..engine.concurrency import finish_write
 from ..engine.db.vec_db.faiss_impl.chunk_edit import body_hash
+from ..engine.knowledge_base.index_identity import pausable_write
 
 
 class CorrectionConflict(ValueError):
@@ -40,6 +41,7 @@ class ChunkCorrections:
             _, _, _, info = await self._current(kb_id, document_id, chunk_id)
             return info
 
+    @pausable_write
     async def apply(self, kb_id, document_id, chunk_id, text, revision):
         if not isinstance(text, str) or not text.strip() or len(text) > 100000:
             raise ValueError("请填写非空的订正正文，最多 100000 个字符。")

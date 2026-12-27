@@ -40,22 +40,40 @@ def opts(**stores):
             for name, s in stores.items()}
 
 
-async def legacy_oracle(retriever, query, kb_ids, options):
-    # 原版顺序：先按库、行顺序合并，再用同一份 IDF 打分，稳定排序后截总条数。
+async def fallback_oracle(retriever, query, kb_ids, options):
+    # 上游回退算法：先按库、行顺序合并语料，只对与查询有共同 token 的块打分。
+    query_tokens = tokenize_text(query, retriever.hit_stopwords)
+    if not query_tokens:
+        return []
+    query_tokens = [sparse._bm25_token(token) for token in query_tokens]
+    query_terms = set(query_tokens)
     chunks, words = [], []
     for kb in kb_ids:
         store = options[kb]["vec_db"].document_storage
         for doc in await store.get_documents(metadata_filters={}, limit=None, offset=None):
             md = json.loads(doc["metadata"])
             chunks.append(sparse.SparseResult(md["chunk_index"], doc["doc_id"], md["kb_doc_id"], kb, doc["text"], 0.0))
-            words.append(tokenize_text(doc["text"], retriever.hit_stopwords))
-    scores = BM25Okapi(words).get_scores(tokenize_text(query, retriever.hit_stopwords))
-    for chunk, score in zip(chunks, scores):
-        chunk.score = float(score)
-    chunks.sort(key=lambda c: c.score, reverse=True)
-    for rank, chunk in enumerate(chunks, 1):
+            words.append([
+                sparse._bm25_token(token)
+                for token in tokenize_text(doc["text"], retriever.hit_stopwords)
+            ])
+    if not chunks or not any(words):
+        return []
+    matching = [
+        index for index, tokens in enumerate(words)
+        if not query_terms.isdisjoint(tokens)
+    ]
+    if not matching:
+        return []
+    scores = BM25Okapi(words).get_batch_scores(query_tokens, matching)
+    results = []
+    for index, score in zip(matching, scores):
+        chunks[index].score = float(score)
+        results.append(chunks[index])
+    results.sort(key=lambda chunk: chunk.score, reverse=True)
+    for rank, chunk in enumerate(results, 1):
         chunk.rank = rank
-    return chunks[:sum(options[kb]["top_k_sparse"] for kb in kb_ids)]
+    return results[:sum(options[kb]["top_k_sparse"] for kb in kb_ids)]
 
 
 async def test_cold_and_warm_equal_old_multilibrary_idf_and_tie_order(storages, monkeypatch):
@@ -64,7 +82,7 @@ async def test_cold_and_warm_equal_old_multilibrary_idf_and_tie_order(storages, 
     search = sparse.SparseRetriever(None)
     options = opts(a=a, b=b)
     cases = [("机型 signal", ["a", "b"]), ("equal", ["b", "a"]), ("equal", ["a", "b"])]
-    expected = [await legacy_oracle(search, query, names, options) for query, names in cases]
+    expected = [await fallback_oracle(search, query, names, options) for query, names in cases]
     scan_a, scan_b = AsyncMock(wraps=a.get_documents), AsyncMock(wraps=b.get_documents)
     monkeypatch.setattr(a, "get_documents", scan_a)
     monkeypatch.setattr(b, "get_documents", scan_b)
@@ -91,7 +109,7 @@ async def test_normal_and_empty_fts_results_never_build_python_corpus(storages, 
     assert hits and hits[0].kb_id == "fts" and hits[0].rank == 1
     assert await search.retrieve("wordsnotinthislibrary", ["fts"], options) == []
     assert not search._bm25_cache
-    expected = await legacy_oracle(search, "phasecalibration", ["tail"], options)
+    expected = await fallback_oracle(search, "phasecalibration", ["tail"], options)
     combined = await search.retrieve("phasecalibration", ["fts", "tail"], options)
     assert combined == sorted(hits + expected, key=lambda c: c.score, reverse=True)
     no_scan.assert_not_awaited()
@@ -102,20 +120,20 @@ async def test_committed_write_and_delete_paths_invalidate_even_same_length(stor
     search = sparse.SparseRetriever(None)
     options = opts(a=a)
 
-    async def bodies():
-        return {d.content for d in await search.retrieve("alpha", ["a"], options)}
+    async def bodies(query):
+        return {d.content for d in await search.retrieve(query, ["a"], options)}
 
-    assert await bodies() == {"alpha"}
+    assert await bodies("alpha") == {"alpha"}
     await a.update_document_by_doc_id("a-0", "bravo")
-    assert await bodies() == {"bravo"}
+    assert await bodies("bravo") == {"bravo"}
     await a.insert_document("new", "charlie", {"kb_doc_id": "new", "chunk_index": 0})
-    assert await bodies() == {"bravo", "charlie"}
+    assert await bodies("charlie") == {"charlie"}
     await a.delete_document_by_doc_id("new")
-    assert await bodies() == {"bravo"}
+    assert await bodies("charlie") == set()
     await a.insert_documents_batch(["batch"], ["delta"], [{"kb_doc_id": "batch", "chunk_index": 0}])
-    assert await bodies() == {"bravo", "delta"}
+    assert await bodies("delta") == {"delta"}
     await a.delete_documents({"kb_doc_id": "batch"})
-    assert await bodies() == {"bravo"}
+    assert await bodies("delta") == set()
 
 
 async def test_chunk_publish_and_rollback_have_correct_cache_visibility(storages):
@@ -222,3 +240,35 @@ async def test_all_punctuation_has_no_sparse_hits(storages):
     a = await storages("a", ("...？！",))
     search = sparse.SparseRetriever(None)
     assert await search.retrieve("关键词", ["a"], opts(a=a)) == []
+
+
+@pytest.mark.parametrize(
+    "query, text, expected",
+    [
+        ("apple", "apple", ["a-1"]),
+        ("aPple", "APPLE", ["a-1"]),
+        ("e", "É", ["a-1"]),
+        ("kiwi", "apple", []),
+        ("か", "が", []),
+    ],
+)
+async def test_bm25_fallback_requires_a_token_match_even_when_idf_is_zero(
+    storages, query, text, expected,
+):
+    a = await storages("a", ("orange", text))
+    search = sparse.SparseRetriever(None)
+    results = await search.retrieve(query, ["a"], opts(a=a))
+    assert [result.chunk_id for result in results] == expected
+
+
+async def test_bm25_fallback_empty_query_does_not_scan_or_build(storages, monkeypatch):
+    a = await storages("a", ("alpha",))
+    search = sparse.SparseRetriever(None)
+    scan = AsyncMock(side_effect=AssertionError("空查询不应全库读取"))
+    build = Mock(side_effect=AssertionError("空查询不应构建 BM25"))
+    monkeypatch.setattr(a, "get_documents", scan)
+    monkeypatch.setattr(search, "_build_corpus", build)
+    assert await search.retrieve("？！", ["a"], opts(a=a)) == []
+    scan.assert_not_awaited()
+    build.assert_not_called()
+    assert not search._bm25_cache

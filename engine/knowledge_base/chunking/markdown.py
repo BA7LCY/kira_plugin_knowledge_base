@@ -75,11 +75,18 @@ class MarkdownChunker(BaseChunker):
             list[str]: 分块后的文本列表
 
         """
-        if not text or not text.strip():
-            return []
-
         chunk_size = kwargs.get("chunk_size", self.chunk_size)
         chunk_overlap = kwargs.get("chunk_overlap", self.chunk_overlap)
+
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be greater than 0")
+        if chunk_overlap < 0:
+            raise ValueError("chunk_overlap must be non-negative")
+        if chunk_overlap >= chunk_size:
+            raise ValueError("chunk_overlap must be less than chunk_size")
+
+        if not text or not text.strip():
+            return []
 
         budget: ChunkBudget | None = kwargs.get("budget")
 
@@ -115,43 +122,46 @@ class MarkdownChunker(BaseChunker):
     async def _sections_to_chunks(
         self, sections: list[_Section], chunk_size: int, chunk_overlap: int,
         budget: ChunkBudget | None = None,
-    ) -> list[tuple[str, bool]]:
-        """将解析后的 sections 转换为 (chunk_text, has_body) 列表"""
-        raw_chunks: list[tuple[str, bool]] = []
+    ) -> list[tuple[str, bool, list[str], bool]]:
+        """Convert parsed sections to (content, has_body, heading_path, is_continuation)."""
+        raw_chunks: list[tuple[str, bool, list[str], bool]] = []
 
         for section in sections:
             section_text = section.text
             heading_path = section.heading_path
             has_body = section.has_body
 
-            # 构建带上下文的文本
-            context_prefix = self._build_context_prefix(heading_path)
-            full_text = context_prefix + section_text
-
-            if len(full_text) <= chunk_size:
-                chunk = full_text.strip()
+            if (
+                len(self._build_context_prefix(heading_path) + section_text)
+                <= chunk_size
+            ):
                 if budget is not None:
-                    budget.add(chunk)
-                raw_chunks.append((chunk, has_body))
-            else:
-                # 章节过长，内部递归分割
-                # 扣除前缀长度，确保添加前缀后不超过 chunk_size
-                prefix_len = self._estimate_prefix_length(heading_path)
-                effective_chunk_size = max(chunk_size // 4, chunk_size - prefix_len)
+                    budget.add(self._apply_heading_context(heading_path, section_text, False))
+                raw_chunks.append((section_text.strip(), has_body, heading_path, False))
+                continue
 
-                sub_chunks = await self._fallback_chunker.chunk(
-                    section_text,
-                    chunk_size=effective_chunk_size,
-                    chunk_overlap=chunk_overlap,
-                    budget=budget.fork() if budget is not None else None,
+            # Split oversized sections after reserving room for the heading prefix.
+            prefix_len = self._estimate_prefix_length(heading_path)
+            effective_chunk_size = max(1, chunk_size // 4, chunk_size - prefix_len)
+            effective_overlap = (
+                min(
+                    (chunk_overlap * effective_chunk_size) // chunk_size,
+                    effective_chunk_size - 1,
                 )
-                for i, sub_chunk in enumerate(sub_chunks):
-                    chunk_text = self._apply_heading_context(
-                        heading_path, sub_chunk, is_continuation=(i > 0)
-                    )
-                    if budget is not None:
-                        budget.add(chunk_text)
-                    raw_chunks.append((chunk_text, True))
+                if effective_chunk_size < chunk_size
+                else chunk_overlap
+            )
+
+            sub_chunks = await self._fallback_chunker.chunk(
+                section_text,
+                chunk_size=effective_chunk_size,
+                chunk_overlap=effective_overlap,
+                budget=budget.fork() if budget is not None else None,
+            )
+            for i, sub_chunk in enumerate(sub_chunks):
+                if budget is not None:
+                    budget.add(self._apply_heading_context(heading_path, sub_chunk, i > 0))
+                raw_chunks.append((sub_chunk, True, heading_path, i > 0))
 
         return raw_chunks
 
@@ -174,40 +184,67 @@ class MarkdownChunker(BaseChunker):
         return f"{title}\n\n{content}".strip()
 
     def _merge_heading_only_chunks(
-        self, raw_chunks: list[tuple[str, bool]], chunk_size: int
+        self,
+        raw_chunks: list[tuple[str, bool, list[str], bool]],
+        chunk_size: int,
     ) -> list[str]:
         """合并没有实质正文的 chunk 到下一个有正文的 chunk"""
         merged: list[str] = []
         pending = ""
+        pending_path: list[str] = []
+        pending_prefix = ""
 
-        for chunk_text, has_body in raw_chunks:
+        for chunk_text, has_body, heading_path, is_continuation in raw_chunks:
             if not chunk_text:
                 continue
             if not has_body:
-                # 纯标题节，暂存；但如果 pending 已经够长，先 flush
-                if pending and len(pending) + len(chunk_text) + 2 > chunk_size:
-                    merged.append(pending.strip())
+                if pending and (
+                    heading_path[: len(pending_path)] != pending_path
+                    or len(pending_prefix) + len(pending) + len(chunk_text) > chunk_size
+                ):
+                    merged.append((pending_prefix + pending).strip())
                     pending = ""
+                    pending_path = []
+                    pending_prefix = ""
+                if not pending:
+                    pending_path = heading_path
+                    pending_prefix = self._build_context_prefix(heading_path)
                 pending += chunk_text + "\n\n"
             else:
                 if pending:
-                    combined = pending + chunk_text
-                    if len(combined) <= chunk_size:
+                    combined = pending_prefix + pending + chunk_text
+                    if (
+                        heading_path[: len(pending_path)] == pending_path
+                        and len(combined) <= chunk_size
+                    ):
                         merged.append(combined.strip())
                     else:
-                        merged.append(pending.strip())
-                        merged.append(chunk_text.strip())
+                        merged.append((pending_prefix + pending).strip())
+                        merged.append(
+                            self._apply_heading_context(
+                                heading_path, chunk_text, is_continuation
+                            )
+                        )
                     pending = ""
+                    pending_path = []
+                    pending_prefix = ""
                 else:
-                    merged.append(chunk_text.strip())
+                    merged.append(
+                        self._apply_heading_context(
+                            heading_path, chunk_text, is_continuation
+                        )
+                    )
 
-        # 处理尾部残留的 pending
         if pending:
             pending_text = pending.strip()
-            if merged and len(merged[-1] + "\n\n" + pending_text) <= chunk_size:
+            if (
+                not pending_prefix
+                and merged
+                and len(merged[-1] + "\n\n" + pending_text) <= chunk_size
+            ):
                 merged[-1] = merged[-1] + "\n\n" + pending_text
             else:
-                merged.append(pending_text)
+                merged.append((pending_prefix + pending_text).strip())
 
         return [c for c in merged if c.strip()]
 
@@ -256,7 +293,8 @@ class MarkdownChunker(BaseChunker):
 
         # 匹配 Markdown 标题行（支持 # 后有或无空格）
         heading_pattern = re.compile(
-            r"^(#{1," + str(self.max_heading_depth) + r"})\s*(.+)$", re.MULTILINE
+            r"^(#{1," + str(self.max_heading_depth) + r"})(?!#)[ \t]*(.+)$",
+            re.MULTILINE,
         )
 
         # 找到所有标题及其位置（排除代码块内的）
@@ -330,7 +368,7 @@ class MarkdownChunker(BaseChunker):
     def _find_fenced_code_ranges(text: str) -> list[tuple[int, int]]:
         """找到所有围栏代码块的 (start, end) 范围"""
         ranges: list[tuple[int, int]] = []
-        fence_pattern = re.compile(r"^(`{3,}|~{3,})", re.MULTILINE)
+        fence_pattern = re.compile(r"^(`{3,}|~{3,})(.*)", re.MULTILINE)
         matches = list(fence_pattern.finditer(text))
 
         i = 0
@@ -344,7 +382,12 @@ class MarkdownChunker(BaseChunker):
             for j in range(i + 1, len(matches)):
                 close_match = matches[j]
                 close_fence = close_match.group(1)
-                if close_fence[0] == fence_char and len(close_fence) >= fence_len:
+                # Only an opening fence can have an info string.
+                if (
+                    close_fence[0] == fence_char
+                    and len(close_fence) >= fence_len
+                    and not close_match.group(2).strip(" \t\r")
+                ):
                     ranges.append((open_match.start(), close_match.end()))
                     i = j + 1
                     break
@@ -355,11 +398,3 @@ class MarkdownChunker(BaseChunker):
             continue
 
         return ranges
-
-    @staticmethod
-    def _is_in_fenced_block(pos: int, ranges: list[tuple[int, int]]) -> bool:
-        """判断给定位置是否在围栏代码块内"""
-        for start, end in ranges:
-            if start <= pos < end:
-                return True
-        return False

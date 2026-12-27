@@ -58,6 +58,14 @@
               <v-icon size="small">mdi-text-box</v-icon>
               <span>{{ kb.chunk_count || 0 }} {{ t('list.chunks') }}</span>
             </div>
+            <v-tooltip :text="t('list.spaceHint')" location="top">
+              <template #activator="{ props }">
+                <div class="stat-item" v-bind="props">
+                  <v-icon size="small">mdi-harddisk</v-icon>
+                  <span>{{ t('list.space') }} {{ formatBytes(kb.size_bytes) }}</span>
+                </div>
+              </template>
+            </v-tooltip>
         </div>
 
         <template #actions>
@@ -110,6 +118,19 @@
     </div>
 
     <div class="kb-fab-stack">
+      <v-tooltip :text="t('list.backup')" location="left">
+        <template #activator="{ props }">
+          <v-btn
+            v-bind="props"
+            color="darkprimary"
+            icon="mdi-backup-restore"
+            size="x-large"
+            variant="elevated"
+            class="kb-fab"
+            @click="showBackupDialog = true"
+          />
+        </template>
+      </v-tooltip>
       <v-tooltip :text="t('list.refresh')" location="left">
         <template #activator="{ props }">
           <v-btn
@@ -236,6 +257,8 @@
       </v-card>
     </v-dialog>
 
+    <BackupRestore v-model="showBackupDialog" @updated="loadKnowledgeBases(true)" />
+
     <!-- 消息提示 -->
     <v-snackbar v-model="snackbar.show" :color="snackbar.color">
       {{ snackbar.text }}
@@ -252,6 +275,7 @@ import { knowledgeApi, providerApi } from '../../api.js'
 import { useModuleI18n } from '../../i18n.js'
 import OutlinedActionListItem from '../../components/shared/OutlinedActionListItem.vue'
 import EmojiPicker from '../../components/shared/EmojiPicker.vue'
+import BackupRestore from '../../components/BackupRestore.vue'
 
 const { tm: t } = useModuleI18n('features/knowledge-base/index')
 const router = useRouter()
@@ -277,6 +301,7 @@ const pendingEmbeddingProvider = ref<string | null>(null)
 // 对话框
 const showCreateDialog = ref(false)
 const showDeleteDialog = ref(false)
+const showBackupDialog = ref(false)
 
 // Snackbar 通知
 const snackbar = ref({
@@ -296,6 +321,20 @@ const formData = ref({
   embedding_provider_id: null,
   rerank_provider_id: null
 })
+
+// 与备份页保持一致的字节显示规则；无法统计时显示占位。
+const formatBytes = (value: any) => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—'
+  if (value < 1024) return value + ' B'
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let size = value / 1024
+  let index = 0
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024
+    index += 1
+  }
+  return size.toFixed(size >= 10 ? 1 : 2) + ' ' + units[index]
+}
 
 // 加载知识库列表
 const loadKnowledgeBases = async (refreshStats = false) => {

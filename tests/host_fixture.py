@@ -5,23 +5,21 @@ import json
 from types import ModuleType, SimpleNamespace as NS
 import sys
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from .offline import Providers
 from pathlib import Path
 
 
-def make_app(tmp):
+def make_app(tmp, auth_dependency=None):
     routes = []
 
     class Register:
         @staticmethod
         def api(method, path, auth=True, **kwargs):
-            assert auth
-
             def decorate(fn):
-                routes.append((method, path, fn.__name__))
+                routes.append((method, path, fn.__name__, auth))
                 return fn
 
             return decorate
@@ -137,11 +135,14 @@ def make_app(tmp):
 
     app = FastAPI(lifespan=lifespan)
     app.state.plugin = plugin
-    for method, path, fn in routes:
+    for method, path, fn, auth in routes:
         app.add_api_route(
             "/api/plugin/kira_plugin_knowledge_base" + path,
             getattr(plugin, fn),
             methods=[method],
+            dependencies=(
+                [Depends(auth_dependency)] if auth_dependency and auth else None
+            ),
         )
 
     @app.exception_handler(

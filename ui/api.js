@@ -1,15 +1,16 @@
 // 轻量适配：请求 KiraAI 插件 API，返回 axios 风格 { data } 结构，便于沿用上游页面代码。
 const base = "/api/plugin/kira_plugin_knowledge_base";
-async function requestJson(url, method = "GET", body, signal) {
-  const h = {};
+export const pluginBase = base;
+export function pluginUrl(path) {
+  return base + path;
+}
+function authHeaders(extra = {}) {
+  const headers = { ...extra };
   const token = localStorage.getItem("jwt_token");
-  if (token) h.Authorization = "Bearer " + token;
-  let payload = body;
-  if (body && !(body instanceof FormData)) {
-    h["Content-Type"] = "application/json";
-    payload = JSON.stringify(body);
-  }
-  const resp = await fetch(url, { method, headers: h, credentials: "same-origin", body: payload, signal });
+  if (token) headers.Authorization = "Bearer " + token;
+  return headers;
+}
+async function decodeJson(resp) {
   let value;
   try { value = await resp.json(); } catch {
     const message = resp.status === 401 || resp.status === 403
@@ -23,6 +24,16 @@ async function requestJson(url, method = "GET", body, signal) {
     throw error;
   }
   return value;
+}
+async function requestJson(url, method = "GET", body, signal) {
+  const h = authHeaders();
+  let payload = body;
+  if (body && !(body instanceof FormData)) {
+    h["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  const resp = await fetch(url, { method, headers: h, credentials: "same-origin", body: payload, signal });
+  return decodeJson(resp);
 }
 export async function raw(path, method = 'GET', body, signal) {
   const value = await requestJson(base + path, method, body, signal);
@@ -47,6 +58,64 @@ export const knowledgeApi = {
   chunks: (id, params) => raw("/knowledge-bases/" + encodeURIComponent(id) + "/chunks?document_id=" + encodeURIComponent(params.document_id) + "&page=" + (params.page || 1) + "&page_size=" + (params.page_size || 100) + (params.search ? "&search=" + encodeURIComponent(params.search) : "")).then(pageResponse),
   deleteChunk: (id, chunkId, docId) => raw("/knowledge-bases/" + encodeURIComponent(id) + "/chunks/" + encodeURIComponent(chunkId) + "?document_id=" + encodeURIComponent(docId), "DELETE").then(pageResponse),
   retrieve: (id, body) => raw("/knowledge-bases/" + encodeURIComponent(id) + "/retrieve", "POST", body).then(pageResponse),
+};
+async function binaryError(resp, fallback) {
+  let value;
+  try { value = await resp.json(); } catch {}
+  const message = typeof value?.detail === "string" ? value.detail : fallback;
+  const error = new Error(message);
+  error.status = resp.status;
+  return error;
+}
+async function requestBinary(path, signal) {
+  const resp = await fetch(base + path, { method: "GET", headers: authHeaders(), credentials: "same-origin", signal });
+  if (!resp.ok) throw await binaryError(resp, "下载备份失败（HTTP " + resp.status + "）。");
+  return resp.blob();
+}
+async function requestUploadChunk(path, chunk, signal) {
+  const resp = await fetch(base + path, {
+    method: "PUT",
+    headers: authHeaders({ "Content-Type": "application/octet-stream" }),
+    credentials: "same-origin",
+    body: chunk,
+    signal,
+  });
+  return decodeJson(resp);
+}
+async function requestRange(path, start, end, { signal, ifRange } = {}) {
+  const headers = authHeaders({ Range: "bytes=" + start + "-" + end });
+  if (ifRange) headers["If-Range"] = ifRange;
+  const resp = await fetch(base + path, { method: "GET", headers, credentials: "same-origin", signal });
+  if (resp.status === 416) return resp;
+  if (!resp.ok) throw await binaryError(resp, "下载备份失败（HTTP " + resp.status + "）。");
+  return resp;
+}
+export const backupApi = {
+  list: () => raw("/backups"),
+  create: (payload) => raw("/backups", "POST", payload),
+  preflight: (name, plan) => raw("/backups/" + encodeURIComponent(name) + "/preflight", "POST", plan),
+  restore: (name, plan) => raw("/backups/" + encodeURIComponent(name) + "/restore", "POST", plan),
+  remove: (name) => raw("/backups/" + encodeURIComponent(name), "DELETE"),
+  upload: (formData) => raw("/backups/upload", "POST", formData),
+  download: (name, signal) => requestBinary("/backups/" + encodeURIComponent(name) + "/download", signal),
+  startUpload: (payload) => raw("/backups/uploads", "POST", payload),
+  uploadStatus: (uploadId) => raw("/backups/uploads/" + encodeURIComponent(uploadId)),
+  uploadChunk: (uploadId, index, chunk, signal) => requestUploadChunk(
+    "/backups/uploads/" + encodeURIComponent(uploadId) + "/chunks/" + encodeURIComponent(index), chunk, signal,
+  ).then(value => {
+    if (value && value.status === "ok") return value.data;
+    if (value && value.detail) throw new Error(value.detail);
+    throw new Error(value?.message || "上传分块失败，请重试。");
+  }),
+  completeUpload: (uploadId) => raw("/backups/uploads/" + encodeURIComponent(uploadId) + "/complete", "POST"),
+  abortUpload: (uploadId) => raw("/backups/uploads/" + encodeURIComponent(uploadId), "DELETE"),
+  createDownloadLink: (name, ttlSeconds) => raw(
+    "/backups/" + encodeURIComponent(name) + "/download-link", "POST",
+    ttlSeconds === undefined ? {} : { ttl_seconds: ttlSeconds },
+  ),
+  downloadRange: (name, start, end, options) => requestRange(
+    "/backups/" + encodeURIComponent(name) + "/download", start, end, options,
+  ),
 };
 export const providerApi = {
   listByProviderType: async (types) => {

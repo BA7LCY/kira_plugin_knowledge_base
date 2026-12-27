@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 import json
 import os
+import unicodedata
 from sys import getsizeof
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,18 @@ _BM25_CACHE_BYTES = 64 * 1024 * 1024
 _BM25Key = tuple[tuple[str, tuple[object, int]], ...]
 
 
+def _bm25_token(token: str) -> str:
+    """Fold case and Latin accents like the FTS5 unicode61 index."""
+    if token.isascii():
+        return token.lower()
+    return "".join(
+        unicodedata.normalize("NFD", char)[0]
+        if unicodedata.name(char, "").startswith("LATIN ")
+        else char
+        for char in token
+    ).lower()
+
+
 @dataclass
 class SparseResult:
     """稀疏检索结果"""
@@ -51,6 +64,7 @@ class _BM25Corpus:
     chunks: tuple[SparseResult, ...]
     index: BM25Okapi | None
     weight: int
+    token_sets: tuple[frozenset[str], ...]
 
 
 class SparseRetriever:
@@ -149,7 +163,7 @@ class SparseRetriever:
 
     def _build_corpus(self, rows: list[tuple[str, dict]]) -> _BM25Corpus:
         if not rows:
-            return _BM25Corpus((), None, 0)
+            return _BM25Corpus((), None, 0, ())
 
         from rank_bm25 import BM25Okapi
 
@@ -161,17 +175,22 @@ class SparseRetriever:
                 chunk_id=doc["doc_id"], chunk_index=chunk_md["chunk_index"],
                 doc_id=chunk_md["kb_doc_id"], kb_id=kb_id, content=doc["text"], score=0.0,
             ))
-            tokenized_corpus.append(tokenize_text(doc["text"], self.hit_stopwords))
+            tokenized_corpus.append([
+                _bm25_token(token)
+                for token in tokenize_text(doc["text"], self.hit_stopwords)
+            ])
         if not any(tokenized_corpus):
             # 全是标点或停用词时没有词表，不让 BM25 除以零。
-            return _BM25Corpus((), None, 0)
+            return _BM25Corpus((), None, 0, ())
 
         index = BM25Okapi(tokenized_corpus)
+        token_sets = tuple(frozenset(tokens) for tokens in tokenized_corpus)
         # 按正文、标识、词典及词频的估计保留大小限容，不按文档数量猜内存。
         weight = sum(512 + sum(map(getsizeof, (c.content, c.chunk_id, c.doc_id))) for c in chunks)
         weight += sum(getsizeof(freq) + sum(map(getsizeof, freq)) for freq in index.doc_freqs)
         weight += getsizeof(index.idf) + sum(map(getsizeof, index.idf.values()))
-        return _BM25Corpus(tuple(chunks), index, weight)
+        weight += sum(getsizeof(tokens) + sum(map(getsizeof, tokens)) for tokens in token_sets)
+        return _BM25Corpus(tuple(chunks), index, weight, token_sets)
 
     async def _retrieve_with_bm25(
         self,
@@ -180,6 +199,13 @@ class SparseRetriever:
         kb_options: dict,
         query_tokens: list[str] | None = None,
     ) -> list[SparseResult]:
+        if query_tokens is None:
+            query_tokens = tokenize_text(query, self.hit_stopwords)
+        if not query_tokens:
+            return []
+        query_tokens = [_bm25_token(token) for token in query_tokens]
+        query_terms = set(query_tokens)
+
         sources = []
         top_k_sparse = 0
         for kb_id in kb_ids:
@@ -215,11 +241,23 @@ class SparseRetriever:
 
         if corpus.index is None:
             return []
-        scores = corpus.index.get_scores(
-            query_tokens if query_tokens is not None else tokenize_text(query, self.hit_stopwords)
+        matching_indices = [
+            i for i, tokens in enumerate(corpus.token_sets)
+            if not query_terms.isdisjoint(tokens)
+        ]
+        if not matching_indices:
+            return []
+        scores = corpus.index.get_batch_scores(query_tokens, matching_indices)
+        order = sorted(
+            range(len(matching_indices)),
+            key=lambda i: float(scores[i]),
+            reverse=True,
         )
-        order = sorted(range(len(corpus.chunks)), key=lambda i: float(scores[i]), reverse=True)
         return [
-            replace(corpus.chunks[i], score=float(scores[i]), rank=rank)
+            replace(
+                corpus.chunks[matching_indices[i]],
+                score=float(scores[i]),
+                rank=rank,
+            )
             for rank, i in enumerate(order[:top_k_sparse], start=1)
         ]

@@ -230,6 +230,61 @@ async def test_invalid_vector_is_rejected_before_any_vector_or_text_mutation(tmp
         await manager.terminate()
 
 
+async def test_faiss_retrieve_top_k_compatibility_and_delete_returns_bool(tmp_path):
+    manager = KnowledgeBaseManager(Providers(), tmp_path)
+    await manager.initialize()
+    try:
+        h = await manager.create_kb("FAISS interface", embedding_provider_id="dense")
+        db = h.vec_db
+        ids = await db.insert_batch(["alpha", "bravo"], ids=["alpha-chunk", "bravo-chunk"])
+        assert isinstance(ids, list) and len(ids) == 2
+        assert all(isinstance(row_id, int) for row_id in ids)
+
+        top = await db.retrieve("alpha", top_k=1)
+        legacy = await db.retrieve("alpha", k=1)
+        assert len(top) == 1 and len(legacy) == 1
+        assert top[0].data["doc_id"] == legacy[0].data["doc_id"]
+
+        with pytest.raises(TypeError, match="Specify only one of top_k and k"):
+            await db.retrieve("alpha", top_k=1, k=1)
+
+        assert await db.delete("alpha-chunk") is True
+        assert await db.delete("alpha-chunk") is False
+        assert await db.delete("missing-chunk") is False
+        remaining = await db.retrieve("alpha", top_k=5)
+        assert all(result.data["doc_id"] != "alpha-chunk" for result in remaining)
+    finally:
+        await manager.terminate()
+
+
+async def test_rank_fusion_dense_weight_override_and_validation():
+    import json
+
+    from kira_plugin_knowledge_base.engine.db.vec_db.base import Result
+    from kira_plugin_knowledge_base.engine.knowledge_base.retrieval.rank_fusion import RankFusion
+    from kira_plugin_knowledge_base.engine.knowledge_base.retrieval.sparse_retriever import SparseResult
+
+    dense = [Result(0.99, {
+        "doc_id": "dense-best",
+        "text": "dense",
+        "metadata": json.dumps({"chunk_index": 0, "kb_doc_id": "doc-dense", "kb_id": "kb"}),
+    })]
+    sparse = [SparseResult(
+        chunk_index=0, chunk_id="sparse-best", doc_id="doc-sparse", kb_id="kb",
+        content="sparse", score=10.0, rank=1,
+    )]
+    fusion = RankFusion(None)
+    default = await fusion.fuse(dense, sparse)
+    assert [r.chunk_id for r in default] == ["dense-best", "sparse-best"]
+    tuned = await fusion.fuse(dense, sparse, dense_weight=0.2)
+    assert [r.chunk_id for r in tuned] == ["sparse-best", "dense-best"]
+    assert tuned[0].score == pytest.approx(0.8)
+    with pytest.raises(ValueError, match="dense_weight"):
+        await fusion.fuse(dense, sparse, dense_weight=-0.1)
+    with pytest.raises(ValueError, match="dense_weight"):
+        await fusion.fuse(dense, sparse, dense_weight=1.1)
+
+
 @pytest.mark.parametrize("whole_document", [False, True])
 async def test_delete_index_io_failure_leaves_text_and_vectors_unchanged(
     tmp_path, monkeypatch, whole_document,

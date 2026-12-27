@@ -38,6 +38,7 @@ class KnowledgeBase(BaseKBModel, table=True):
     rerank_provider_id: str | None = Field(default=None, max_length=100)
     vector_generation: str = Field(default="legacy", nullable=False)
     vector_fingerprint: str | None = Field(default=None)
+    vector_connection: str | None = Field(default=None)
     # 分块配置参数
     chunk_size: int | None = Field(default=512, nullable=True)
     chunk_overlap: int | None = Field(default=50, nullable=True)

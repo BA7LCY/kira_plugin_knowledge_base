@@ -10,11 +10,14 @@
     "loading": "正在加载...",
     "documents": "文档",
     "chunks": "分块",
+    "space": "占用",
+    "spaceHint": "该知识库目录的总占用，包含文档、媒体和全部索引版本。",
     "sessionConfig": "会话配置",
     "initError": "初始化失败",
     "retry": "重试",
     "noDescription": "暂无描述",
-    "switchLegacy": "切换到旧版知识库"
+    "switchLegacy": "切换到旧版知识库",
+    "backup": "备份与恢复"
   },
   "card": {
     "edit": "编辑",

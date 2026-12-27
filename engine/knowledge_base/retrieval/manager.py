@@ -9,10 +9,8 @@ import re
 import time
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
-
 from ...ports import logger
-from ...db.vec_db.base import Result
+from ...db.vec_db.base import BaseVecDB, Result
 from ..kb_db_sqlite import KBSQLiteDatabase
 from .rank_fusion import RankFusion
 from .sparse_retriever import SparseRetriever
@@ -20,15 +18,12 @@ from ...ports import RerankProvider
 
 from ..kb_helper import KBHelper
 
-if TYPE_CHECKING:
-    from ...db.vec_db.faiss_impl import FaissVecDB
-
 RERANK_AUTH_BILLING_STATUS_CODES = frozenset({401, 402, 403})
 DEFAULT_RERANK_AUTH_COOLDOWN_SECONDS = 300.0
 DEFAULT_RERANK_AUTH_MAX_COOLDOWN_SECONDS = 1800.0
 
 _HTTP_STATUS_TEXT_RE = re.compile(
-    r"\b(?:HTTP\s*|status[_\s]*code[:=\s]*)(401|402|403)\b",
+    r"\b(?:HTTP\s*|status[_\s]*code[:=\s]*)([1-5][0-9]{2})\b",
     re.IGNORECASE,
 )
 
@@ -73,6 +68,7 @@ def _extract_http_status(exc: BaseException) -> int | None:
         The extracted HTTP status code (100-599), or None if unavailable.
     """
     seen: set[int] = set()
+    text_status = None
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
@@ -90,11 +86,15 @@ def _extract_http_status(exc: BaseException) -> int | None:
                     and 100 <= raw <= 599
                 ):
                     return raw
-        match = _HTTP_STATUS_TEXT_RE.search(str(current))
-        if match:
-            return int(match.group(1))
+        # A wrapper's status text must not hide an auth error in the cause.
+        for match in _HTTP_STATUS_TEXT_RE.finditer(str(current)):
+            code = int(match.group(1))
+            if code in RERANK_AUTH_BILLING_STATUS_CODES:
+                return code
+            if text_status is None:
+                text_status = code
         current = current.__cause__ or current.__context__
-    return None
+    return text_status
 
 
 def _resolve_rerank_provider_id(
@@ -273,6 +273,7 @@ class RetrievalManager:
         kb_id_helper_map: dict[str, KBHelper],
         top_k_fusion: int = 20,
         top_m_final: int = 5,
+        dense_weight: float | None = None,
     ) -> list[RetrievalResult]:
         """混合检索
 
@@ -286,7 +287,7 @@ class RetrievalManager:
             query: 查询文本
             kb_ids: 知识库 ID 列表
             top_m_final: 最终返回数量
-            enable_rerank: 是否启用 Rerank
+            dense_weight: 本次融合使用的稠密检索权重，None 时使用默认值
 
         Returns:
             List[RetrievalResult]: 检索结果列表
@@ -344,6 +345,7 @@ class RetrievalManager:
             dense_results=dense_results,
             sparse_results=sparse_results,
             top_k=top_k_fusion,
+            dense_weight=dense_weight,
         )
         time_end = time.time()
         logger.debug(
@@ -468,11 +470,11 @@ class RetrievalManager:
             if kb_id not in kb_options:
                 continue
             try:
-                vec_db: FaissVecDB = kb_options[kb_id]["vec_db"]
+                vec_db: BaseVecDB = kb_options[kb_id]["vec_db"]
                 dense_k = int(kb_options[kb_id]["top_k_dense"])
                 vec_results = await vec_db.retrieve(
                     query=query,
-                    k=dense_k,
+                    top_k=dense_k,
                     fetch_k=dense_k * 2,
                     rerank=False,  # 稠密检索阶段不进行 rerank
                     metadata_filters={"kb_id": kb_id},

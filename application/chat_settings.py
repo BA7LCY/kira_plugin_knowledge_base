@@ -1,7 +1,21 @@
 """聊天检索配置：读取旧版格式，网页使用数组、对象和数值。"""
 import json
+import math
 
 LIMITS = {"kb_fusion_top_k": 20, "kb_final_top_k": 5}
+DENSE_WEIGHT = "kb_dense_weight"
+DENSE_WEIGHT_DEFAULT = 0.9
+
+
+def _dense_weight(value):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not 0 <= value <= 1
+    ):
+        raise ValueError("稠密权重必须是 0 到 1 之间的数值，原设置未改变。")
+    return float(value)
 
 
 def _names(value):
@@ -52,6 +66,10 @@ def read_chat_settings(cfg):
     for key, default in LIMITS.items():
         n = cfg.get(key)
         values[key] = n if type(n) is int and 1 <= n <= 1000 else default
+    try:
+        values[DENSE_WEIGHT] = _dense_weight(cfg.get(DENSE_WEIGHT))
+    except ValueError:
+        values[DENSE_WEIGHT] = DENSE_WEIGHT_DEFAULT
     return values
 
 
@@ -65,7 +83,7 @@ def effective_chat_settings(cfg, sid):
 
 
 def chat_settings_patch(data):
-    unknown = set(data) - {"chat_libraries", "chat_mode", "session_libraries", *LIMITS}
+    unknown = set(data) - {"chat_libraries", "chat_mode", "session_libraries", DENSE_WEIGHT, *LIMITS}
     if unknown or not data:
         raise ValueError("请只保存已修改的知识库设置。")
     patch = dict(data)
@@ -80,4 +98,6 @@ def chat_settings_patch(data):
     for key in LIMITS.keys() & patch.keys():
         if type(patch[key]) is not int or not 1 <= patch[key] <= 1000:
             raise ValueError("结果数必须是 1 到 1000 的整数，原设置未改变。")
+    if DENSE_WEIGHT in patch:
+        patch[DENSE_WEIGHT] = _dense_weight(patch[DENSE_WEIGHT])
     return patch

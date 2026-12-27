@@ -62,6 +62,7 @@ class RankFusion:
         dense_results: list[Result],
         sparse_results: list[SparseResult],
         top_k: int = 20,
+        dense_weight: float | None = None,
     ) -> list[FusedResult]:
         """融合稠密和稀疏检索结果。
 
@@ -74,11 +75,15 @@ class RankFusion:
             dense_results: 稠密检索结果
             sparse_results: 稀疏检索结果
             top_k: 返回结果数量
+            dense_weight: 本次融合使用的稠密检索权重，None 时使用初始化值
 
         Returns:
             List[FusedResult]: 融合后的结果列表
 
         """
+        weight = self.dense_weight if dense_weight is None else dense_weight
+        if not 0 <= weight <= 1:
+            raise ValueError("dense_weight must be between 0 and 1")
         if top_k <= 0:
             return []
 
@@ -142,9 +147,9 @@ class RankFusion:
         rrf_scores: dict[str, float] = {}
 
         for identifier in all_chunk_ids:
-            fusion_scores[identifier] = self.dense_weight * normalized_dense.get(
+            fusion_scores[identifier] = weight * normalized_dense.get(
                 identifier, 0.0
-            ) + (1 - self.dense_weight) * normalized_sparse.get(identifier, 0.0)
+            ) + (1 - weight) * normalized_sparse.get(identifier, 0.0)
 
             rrf_score = 0.0
             if identifier in dense_ranks:

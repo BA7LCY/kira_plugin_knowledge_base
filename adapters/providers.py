@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from numbers import Real
 from pathlib import Path
 from types import SimpleNamespace
+from ..engine.knowledge_base.index_identity import model_identity
 from ..engine.ports import EmbeddingProvider
 from .tavily_keys import TavilyKeys
 
@@ -135,6 +136,36 @@ class KiraProviders:
                         }
                     )
         return out
+
+    def describe_model(self, ref, dimension=0):
+        """Return provider availability and fingerprint without calling a model."""
+        if not isinstance(ref, str) or len(parts := ref.split(":", 2)) != 3:
+            return {"available": False, "fingerprint": None}
+        kind, pid, mid = parts
+        if kind not in ("embedding", "rerank", "llm"):
+            return {"available": False, "fingerprint": None}
+        try:
+            client = self.ctx.provider_mgr.get_model_client(pid, mid, kind)
+        except Exception:
+            return {"available": False, "fingerprint": None}
+        if client is None:
+            return {"available": False, "fingerprint": None}
+        if kind != "embedding" or not isinstance(dimension, int) or dimension <= 0:
+            return {"available": True, "fingerprint": None}
+        try:
+            identity = model_identity(
+                ref, SimpleNamespace(client=client, get_dim=lambda: dimension)
+            )
+        except Exception:
+            return {"available": True, "fingerprint": None}
+        return {
+            "available": True,
+            "fingerprint": identity.get("fingerprint"),
+            "legacy": identity.get("legacy"),
+            "connection": identity.get("connection"),
+            "label": identity.get("label"),
+            "dimension": identity.get("dimension"),
+        }
 
     async def get_provider_by_id(self, ref):
         if not isinstance(ref, str) or len(parts := ref.split(":", 2)) != 3:

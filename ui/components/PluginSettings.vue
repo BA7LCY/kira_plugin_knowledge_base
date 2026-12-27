@@ -19,6 +19,11 @@
               <v-text-field :id="'settings-' + key" v-model.number="form[key]" type="number" min="1" max="1000" step="1"
                 variant="outlined" density="compact" :aria-label="fields[key].name" hide-details :disabled="saving" />
             </div>
+            <div v-for="key in weights" :key="key" class="config-row">
+              <label :for="'settings-' + key"><b>{{ fields[key].name }}</b><p>{{ fields[key].hint }}</p></label>
+              <v-text-field :id="'settings-' + key" v-model.number="form[key]" type="number" min="0" max="1" step="0.05"
+                variant="outlined" density="compact" :aria-label="fields[key].name" hide-details :disabled="saving" />
+            </div>
             <div class="config-row"><label for="settings-agentic"><b>{{ fields.chat_mode.name }}</b><p>{{ fields.chat_mode.hint }}</p></label>
               <v-switch id="settings-agentic" v-model="form.chat_mode" true-value="agent" false-value="normal" color="primary"
                 density="compact" hide-details class="switch-cell" :aria-label="fields.chat_mode.name" :disabled="saving" /></div>
@@ -60,6 +65,7 @@ import TavilyKeyDialog from '../views/knowledge-base/components/TavilyKeyDialog.
 
 const emit = defineEmits(['close']);
 const limits = ['kb_fusion_top_k', 'kb_final_top_k'];
+const weights = ['kb_dense_weight'];
 const rulesInvalid = ref(false), replaceRules = ref(false);
 const form = ref({}), original = ref(null);
 const loading = ref(true), saving = ref(false), saved = ref(false), error = ref('');
@@ -96,6 +102,14 @@ async function save() {
       if (!(key in patch)) continue;
       const n = Number(patch[key]);
       if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error(fields[key].name + '必须是 1 到 1000 的整数。');
+      patch[key] = n;
+    }
+    for (const key of weights) {
+      if (!(key in patch)) continue;
+      const raw = patch[key];
+      const n = Number(raw);
+      if (raw === '' || raw === null || typeof raw === 'boolean' || !Number.isFinite(n) || n < 0 || n > 1)
+        throw new Error(fields[key].name + '必须是 0 到 1 之间的数值。');
       patch[key] = n;
     }
     if ('session_libraries' in patch) {

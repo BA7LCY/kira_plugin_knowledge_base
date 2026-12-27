@@ -17,7 +17,7 @@ from ..engine.knowledge_base.import_budget import (
 )
 
 
-def _check_length(request: Request, limit: int, *, required: bool = False) -> None:
+def _check_length(request: Request, limit: int | None, *, required: bool = False) -> None:
     value = request.headers.get("content-length")
     if value is None:
         if required:
@@ -25,16 +25,18 @@ def _check_length(request: Request, limit: int, *, required: bool = False) -> No
         return
     if not value.isascii() or not value.isdecimal():
         raise HTTPException(400, "无效的 Content-Length。")
+    if limit is None:
+        return
     digits = value.lstrip("0") or "0"
     if len(digits) > len(str(limit)) or int(digits) > limit:
         raise ImportLimitError(f"导入请求超过 {limit} 字节，未接纳任务。")
 
 
-async def _limited_stream(request: Request, limit: int):
+async def _limited_stream(request: Request, limit: int | None):
     received = 0
     async for block in request.stream():
         received += len(block)
-        if received > limit:
+        if limit is not None and received > limit:
             raise ImportLimitError(f"导入请求超过 {limit} 字节，未接纳任务。")
         yield block
 
@@ -54,14 +56,24 @@ async def read_import_json(request: Request, max_bytes: int):
 
 
 @asynccontextmanager
-async def read_import_form(request: Request):
+async def read_import_form(
+    request: Request,
+    *,
+    max_bytes: int | None = None,
+    unlimited: bool = False,
+    timeout_seconds: float | None = MAX_BODY_SECONDS,
+):
+    limit = None if unlimited else (MAX_MULTIPART_BYTES if max_bytes is None else max_bytes)
     if parse_options_header(request.headers.get("content-type", ""))[0] != b"multipart/form-data":
         raise HTTPException(400, "Content-Type 须为 multipart/form-data。")
-    _check_length(request, MAX_MULTIPART_BYTES, required=True)
-    parser = MultiPartParser(request.headers, _limited_stream(request, MAX_MULTIPART_BYTES))
+    _check_length(request, limit, required=True)
+    parser = MultiPartParser(request.headers, _limited_stream(request, limit))
     try:
-        async with asyncio.timeout(MAX_BODY_SECONDS):
+        if timeout_seconds is None:
             form = await parser.parse()
+        else:
+            async with asyncio.timeout(timeout_seconds):
+                form = await parser.parse()
     except BaseException as exc:
         # 早期 Starlette 只对 MultiPartException 关闭未完成的暂存句柄。
         for handle in getattr(parser, "_files_to_close_on_error", ()):

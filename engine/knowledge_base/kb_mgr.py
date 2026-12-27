@@ -13,7 +13,7 @@ from .chunking.base import validate_chunk_geometry
 from .chunking.recursive import RecursiveCharacterChunker
 from .kb_db_sqlite import KBSQLiteDatabase
 from ..concurrency import finish_write
-from .index_identity import serialized_write
+from .index_identity import pausable_write, serialized_write
 from .kb_helper import KBHelper
 from .models import KBDocument, KnowledgeBase
 from .retrieval.manager import RetrievalManager, RetrievalResult
@@ -44,6 +44,7 @@ class KnowledgeBaseManager:
         self.db_path = self.root / "kb.db"
         self.provider_manager = provider_manager
         self._session_deleted_callback_registered = False
+        self.versions = None
 
         self.kb_insts: dict[str, KBHelper] = {}
 
@@ -102,6 +103,7 @@ class KnowledgeBaseManager:
                 )
             self.kb_insts[record.kb_id] = kb_helper
 
+    @pausable_write
     async def create_kb(
         self,
         kb_name: str,
@@ -268,6 +270,55 @@ class KnowledgeBaseManager:
             raise ValueError("知识库名称已存在，原设置未改变。") from exc
         return helper
 
+    async def _verify_connection(self, kb_helper: KBHelper) -> None:
+        """Verify a changed embedding connection before the first retrieval."""
+        if not kb_helper.connection_pending:
+            return
+        if kb_helper.connection_blocked:
+            raise ValueError(
+                kb_helper.connection_error
+                or "嵌入连接配置已变化，抽样验证未通过，请手动验证或重建候选索引。"
+            )
+        versions = getattr(self, "versions", None)
+        if versions is None:
+            raise ValueError(
+                "嵌入连接配置已变化，但索引版本管理尚未就绪，请重启插件或手动重建候选索引。"
+            )
+        kb = kb_helper.kb
+        try:
+            report = await versions.verify(
+                kb.kb_id,
+                kb.vector_generation,
+                kb.embedding_provider_id,
+                confirm=False,
+                force=True,
+            )
+        except Exception as exc:
+            kb_helper.connection_error = (
+                f"嵌入连接变化后的抽样验证暂时失败：{exc} 将在下次检索时重试。"
+            )
+            raise ValueError(kb_helper.connection_error) from exc
+        if report.get("passed") and report.get("already"):
+            if kb_helper.connection_pending:
+                target = report.get("target") or {}
+                await kb_helper.confirm_connection(target.get("connection"))
+            return
+        reason = report.get("reason") or "兼容性抽样未通过。"
+        failed = [
+            check for check in report.get("checks", []) if not check.get("passed")
+        ]
+        if any(check.get("key") != "model" for check in failed):
+            kb_helper.connection_blocked = True
+            kb_helper.connection_error = (
+                "嵌入连接变化后的向量抽样验证未通过："
+                f"{reason} 请在知识库设置的索引版本中手动验证、重建或切换候选索引。"
+            )
+        else:
+            kb_helper.connection_error = (
+                f"嵌入连接变化后的抽样验证暂时失败：{reason} 将在下次检索时重试。"
+            )
+        raise ValueError(kb_helper.connection_error)
+
     async def retrieve(
         self,
         query: str,
@@ -275,6 +326,7 @@ class KnowledgeBaseManager:
         top_k_fusion: int = 20,
         top_m_final: int = 5,
         locale: str | None = None,
+        dense_weight: float | None = None,
     ) -> dict | None:
         """从指定知识库中检索相关内容"""
         kb_ids = []
@@ -283,7 +335,9 @@ class KnowledgeBaseManager:
         for kb_name in kb_names:
             if kb_helper := await self.get_kb_by_name(kb_name):
                 try:
-                    await kb_helper._ensure_vec_db()
+                    await kb_helper._ensure_vec_db(allow_pending=True)
+                    if kb_helper.connection_pending:
+                        await self._verify_connection(kb_helper)
                 except Exception as exc:
                     kb_helper.init_error = str(exc)
                 if kb_helper.init_error:
@@ -307,6 +361,7 @@ class KnowledgeBaseManager:
             kb_id_helper_map=kb_id_helper_map,
             top_k_fusion=top_k_fusion,
             top_m_final=top_m_final,
+            dense_weight=dense_weight,
         )
         if not results:
             return None

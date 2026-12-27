@@ -53,6 +53,8 @@ class FixedSizeChunker(BaseChunker):
                 if budget is not None:
                     budget.add(chunk)
                 chunks.append(chunk)
+            if end >= text_len:
+                break
 
             # 移动窗口,保留重叠部分
             start = end - chunk_overlap

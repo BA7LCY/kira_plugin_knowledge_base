@@ -385,11 +385,14 @@ class DocumentStorage:
 
     async def delete_document_by_doc_id(
         self, doc_id: str, *, publish: Callable[[list[int]], None] | None = None,
-    ) -> None:
+    ) -> bool:
         """Delete a document by its doc_id.
 
         Args:
             doc_id (str): The doc_id of the document to delete.
+
+        Returns:
+            bool: True if the document was deleted, False if it did not exist.
 
         """
         assert self.engine is not None, "Database connection is not initialized."
@@ -406,6 +409,8 @@ class DocumentStorage:
                 if publish is not None and document.id is not None:
                     await session.flush()
                     publish([int(document.id)])
+                return True
+        return False
 
     async def get_document_by_doc_id(self, doc_id: str):
         """Retrieve a document by its doc_id.

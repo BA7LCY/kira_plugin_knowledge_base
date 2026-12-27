@@ -21,6 +21,10 @@ if TYPE_CHECKING:
     from ..db.vec_db.faiss_impl import FaissVecDB
 
 
+class WriteInProgressError(RuntimeError):
+    """Raised when a backup or restore cannot pause writes right now."""
+
+
 class KBSQLiteDatabase:
     def __init__(self, db_path: str) -> None:
         """初始化知识库数据库
@@ -33,6 +37,9 @@ class KBSQLiteDatabase:
         self.DATABASE_URL = f"sqlite+aiosqlite:///{db_path}"
         self.inited = False
         self._index_locks = {}
+        self._write_condition = asyncio.Condition()
+        self._active_writes = 0
+        self._writes_paused = False
 
         # 确保目录存在
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +75,39 @@ class KBSQLiteDatabase:
         return self._index_locks.setdefault(kb_id, asyncio.Lock())
 
     @asynccontextmanager
+    async def write_guard(self):
+        """Allow ordinary writes while a backup or restore has not paused them."""
+        async with self._write_condition:
+            while self._writes_paused:
+                await self._write_condition.wait()
+            self._active_writes += 1
+        try:
+            yield
+        finally:
+            async with self._write_condition:
+                self._active_writes -= 1
+                self._write_condition.notify_all()
+
+    @asynccontextmanager
+    async def pause_writes(self):
+        """Stop accepting writes for a short snapshot window.
+
+        Existing writes are never interrupted. If one is still active, the
+        caller gets WriteInProgressError immediately so it can tell the user to
+        retry after the current import or index task finishes.
+        """
+        async with self._write_condition:
+            if self._writes_paused or self._active_writes:
+                raise WriteInProgressError("有写入操作正在进行，请稍后重试。")
+            self._writes_paused = True
+        try:
+            yield
+        finally:
+            async with self._write_condition:
+                self._writes_paused = False
+                self._write_condition.notify_all()
+
+    @asynccontextmanager
     async def get_db(self):
         """获取数据库会话
 
@@ -90,6 +130,8 @@ class KBSQLiteDatabase:
                 await conn.execute(text("ALTER TABLE knowledge_bases ADD COLUMN vector_generation TEXT NOT NULL DEFAULT 'legacy'"))
             if "vector_fingerprint" not in columns:
                 await conn.execute(text("ALTER TABLE knowledge_bases ADD COLUMN vector_fingerprint TEXT"))
+            if "vector_connection" not in columns:
+                await conn.execute(text("ALTER TABLE knowledge_bases ADD COLUMN vector_connection TEXT"))
 
             # 配置 SQLite 性能优化参数
             await conn.execute(text("PRAGMA journal_mode=WAL"))
@@ -371,6 +413,17 @@ class KBSQLiteDatabase:
             stmt = select(KBMedia).where(col(KBMedia.media_id) == media_id)
             result = await session.execute(stmt)
             return result.scalar_one_or_none()
+
+    async def update_vector_identity(
+        self, kb_id: str, fingerprint: str | None, connection: str | None
+    ) -> None:
+        """持久化活动索引的模型身份与连接身份。"""
+        async with self.get_db() as session, session.begin():
+            await session.execute(
+                update(KnowledgeBase)
+                .where(col(KnowledgeBase.kb_id) == kb_id)
+                .values(vector_fingerprint=fingerprint, vector_connection=connection)
+            )
 
     async def update_kb_stats(self, kb_id: str, vec_db: "FaissVecDB") -> None:
         """更新知识库统计信息"""

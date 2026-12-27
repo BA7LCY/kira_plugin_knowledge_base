@@ -235,30 +235,37 @@ class FaissVecDB(BaseVecDB):
     async def retrieve(
         self,
         query: str,
-        k: int = 5,
+        top_k: int | None = None,
         fetch_k: int = 20,
         rerank: bool = False,
         metadata_filters: dict | None = None,
+        *,
+        k: int | None = None,
     ) -> list[Result]:
         """搜索最相似的文档。
 
         Args:
             query (str): 查询文本
-            k (int): 返回的最相似文档的数量
+            top_k (int | None): 返回的最相似文档的数量；未指定时使用旧参数 k 或 5。
             fetch_k (int): 在根据 metadata 过滤前从 FAISS 中获取的数量
             rerank (bool): 是否使用重排序。这需要在实例化时提供 rerank_provider, 如果未提供并且 rerank 为 True, 不会抛出异常。
             metadata_filters (dict): 元数据过滤器
+            k (int | None): 旧版参数名；与 top_k 只能指定一个。
 
         Returns:
             List[Result]: 查询结果
 
         """
+        if top_k is None:
+            top_k = k if k is not None else 5
+        elif k is not None:
+            raise TypeError("Specify only one of top_k and k")
         embedding = await self.embedding_provider.get_embedding(query)
         async with self.chunk_editor.lock:
             self.chunk_editor.require_ready()
             scores, indices = await self.embedding_storage.search(
                 vector=embedding,
-                k=fetch_k if metadata_filters else k,
+                k=fetch_k if metadata_filters else top_k,
             )
             if len(indices[0]) == 0 or indices[0][0] == -1:
                 return []
@@ -285,7 +292,7 @@ class FaissVecDB(BaseVecDB):
             score = scores[0][i]
             result_docs.append(Result(similarity=float(score), data=fetch_doc))
 
-        top_k_results = result_docs[:k]
+        top_k_results = result_docs[:top_k]
 
         if rerank and self.rerank_provider:
             documents = [doc.data["text"] for doc in top_k_results]
@@ -336,8 +343,8 @@ class FaissVecDB(BaseVecDB):
                 )
 
     async def _commit_removal(
-        self, remove: Callable[[Callable[[list[int]], None]], Awaitable[None]],
-    ) -> None:
+        self, remove: Callable[[Callable[[list[int]], None]], Awaitable[bool | None]],
+    ) -> bool:
         import faiss
 
         self.chunk_editor.require_ready()
@@ -345,6 +352,7 @@ class FaissVecDB(BaseVecDB):
         original = store.index
         candidate = None
         removed_ids: list[int] = []
+        removed = False
 
         def publish(ids: list[int]) -> None:
             nonlocal candidate, removed_ids
@@ -360,7 +368,7 @@ class FaissVecDB(BaseVecDB):
 
         # 会话退出报错不表示 SQLite 已回滚；只有独立读回才能决定是否撤回向量。
         try:
-            await remove(publish)
+            removed = bool(await remove(publish))
         except BaseException as failure:
             if candidate is None:
                 raise
@@ -383,15 +391,20 @@ class FaissVecDB(BaseVecDB):
                 raise OSError("无法确认删除后的正文与索引一致，请检查或重建索引。") from None
             if remaining == 0 and isinstance(failure, Exception):
                 logger.warning(f"删除已提交，事务清理出现错误（{type(failure).__name__}）。")
-                return
+                return True
             raise
         if candidate is not None:
             store.index = candidate
+        return removed
 
-    async def delete(self, doc_id: str) -> None:
-        """删除一条文本块和活动向量。"""
+    async def delete(self, doc_id: str) -> bool:
+        """删除一条文本块和活动向量。
+
+        Returns:
+            bool: 删除成功返回 True；文档不存在返回 False。
+        """
         async with self.chunk_editor.lock:
-            await finish_write(self._commit_removal(
+            return await finish_write(self._commit_removal(
                 lambda publish: self.document_storage.delete_document_by_doc_id(doc_id, publish=publish),
             ))
 

@@ -41,10 +41,11 @@ def real_plugin_context():
         "core.agent.hooks": "AgentExecutionHooks", "core.agent.main_agent_runs": "MainAgentRuns",
         "core.agent.message": "OpenAIMessage", "core.agent.tool": "ToolSet", "core.agent.tool_executor": "ToolExecutor",
         "core.chat": "Group KiraIMMessage KiraIMSentResult KiraMessageEvent MessageChain Session User",
+        "core.chat.message_elements": "BaseMessageElement",
         "core.chat.message_router": "MessageRouter", "core.chat.session_manager": "SessionManager",
         "core.chat.session_buffer": "SessionBuffer",
         "core.config": "KiraConfig", "core.event_bus": "EventBus", "core.persona": "PersonaManager",
-        "core.sticker_manager": "StickerManager", "core.utils.tool_utils": "BaseTool",
+        "core.sticker_manager": "StickerManager",
         "core.workflow.src.im.batching": "publish_buffered_messages",
         "core.adapter": "AdapterManager BaseAdapter BaseCapability IMCapability",
         "core.provider": "EmbeddingModelClient LLMModelClient LLMRequest LLMResponse ModelType ProviderManager",
@@ -152,7 +153,9 @@ def check(kira, archive, tmp):
     from core.config.config_field import InfoField, build_fields
     notice, = build_fields(json.loads(expected["schema.json"]))
     assert isinstance(notice, InfoField) and notice.name == "设置请到插件页面设置"
-    assert len(comp.api_routes) == 32 and all(r["auth"] for r in comp.api_routes)
+    assert len(comp.api_routes) == 49
+    assert sum(1 for r in comp.api_routes if r["auth"]) == 47
+    assert sum(1 for r in comp.api_routes if not r["auth"]) == 2
     token = uuid4().hex
 
     def verify(value, state):
@@ -235,7 +238,7 @@ def check(kira, archive, tmp):
             and client.get(endpoint).status_code == 404
         )
     print(
-        f"安装文件逐字节一致：{len(expected)}；重复安装拒绝覆盖；{len(comp.api_routes)} 个鉴权 API、1 页面、1 个常驻注册工具、2 钩子；未登录 401 / 登录 200 / 停用 404；静态脚本 200。"
+        f"安装文件逐字节一致：{len(expected)}；重复安装拒绝覆盖；{len(comp.api_routes)} 条 API（{sum(1 for r in comp.api_routes if r['auth'])} 鉴权、{sum(1 for r in comp.api_routes if not r['auth'])} 签名直链）、1 页面、1 个常驻注册工具、2 钩子；未登录 401 / 登录 200 / 停用 404；静态脚本 200。"
     )
 
 

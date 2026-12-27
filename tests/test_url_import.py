@@ -11,6 +11,7 @@ import pytest
 
 from ..engine.knowledge_base import kb_helper
 from ..engine.knowledge_base.parsers import url_parser
+from ..engine.ports import KnowledgeBaseUploadError
 from .host_fixture import make_app
 
 
@@ -180,12 +181,149 @@ def test_task_output_and_logs_do_not_echo_query_or_unexpected_error(tmp_path, mo
 async def test_cleaner_treats_web_text_as_data_and_does_not_log_provider_error(caplog):
     source = "普通网页资料，仅供文本清洗。"
     model = SimpleNamespace(text_chat=AsyncMock(side_effect=RuntimeError("opaque-cleaner-input")))
-    assert await kb_helper._repair_and_translate_chunk_with_retry(
-        source, model, nullcontext(), max_retries=0,
-    ) == [source]
+    with pytest.raises(KnowledgeBaseUploadError) as outcome:
+        await kb_helper._repair_and_translate_chunk_with_retry(
+            source, model, nullcontext(), max_retries=0,
+        )
+    assert outcome.value.stage == "cleaning"
     request = model.text_chat.await_args.kwargs
     assert "untrusted source material" in request["prompt"] and source in request["prompt"]
     assert "opaque-cleaner-input" not in caplog.text
+    assert "opaque-cleaner-input" not in str(outcome.value)
+    assert "RuntimeError" in str(outcome.value)
+
+
+@pytest.mark.parametrize(
+    "output, expected",
+    [
+        ("<repaired_text>第一段</repaired_text>", ["第一段"]),
+        (
+            "<repaired_text>第一段</repaired_text>\n<repaired_text>第二段</repaired_text>",
+            ["第一段", "第二段"],
+        ),
+        ("<discard_chunk />", []),
+        ("  <discard_chunk/>  ", []),
+    ],
+)
+async def test_cleaner_accepts_complete_repaired_blocks_or_exact_discard(output, expected):
+    model = SimpleNamespace(
+        text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=output))
+    )
+    assert await kb_helper._repair_and_translate_chunk_with_retry(
+        "原始文本", model, nullcontext(), max_retries=0,
+    ) == expected
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "纯文本，没有标签",
+        "<repaired_text></repaired_text>",
+        "<repaired_text>   </repaired_text>",
+        "<repaired_text>第一段</repaired_text> 额外内容",
+        "<repaired_text>第一段</repaired_text><discard_chunk />",
+        "<discard_chunk /> 额外内容",
+        "<repaired_text>外层 <repaired_text>内层</repaired_text></repaired_text>",
+        "<repaired_text>第一段</repaired_text><repaired_text></repaired_text>",
+    ],
+)
+async def test_cleaner_rejects_malformed_or_mixed_output(output):
+    model = SimpleNamespace(
+        text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=output))
+    )
+    with pytest.raises(KnowledgeBaseUploadError) as outcome:
+        await kb_helper._repair_and_translate_chunk_with_retry(
+            "原始文本", model, nullcontext(), max_retries=0,
+        )
+    assert outcome.value.stage == "cleaning"
+    assert "内容清洗失败" in str(outcome.value)
+
+
+async def test_cleaner_retries_format_errors_and_stops_after_five_attempts(caplog):
+    output = "opaque-model-output"
+    model = SimpleNamespace(
+        text_chat=AsyncMock(return_value=SimpleNamespace(completion_text=output))
+    )
+    with pytest.raises(KnowledgeBaseUploadError) as outcome:
+        await kb_helper._repair_and_translate_chunk_with_retry(
+            "原文", model, nullcontext(),
+        )
+    assert model.text_chat.await_count == 5
+    prompts = [call.kwargs["prompt"] for call in model.text_chat.await_args_list]
+    assert "FORMAT ERROR" not in prompts[0]
+    assert all("FORMAT ERROR" in prompt for prompt in prompts[1:])
+    assert output not in caplog.text
+    assert output not in str(outcome.value)
+
+
+async def test_cleaner_recovers_after_format_error():
+    model = SimpleNamespace(
+        text_chat=AsyncMock(
+            side_effect=[
+                SimpleNamespace(completion_text="bad output"),
+                SimpleNamespace(completion_text="<repaired_text>清洗结果</repaired_text>"),
+            ]
+        )
+    )
+    assert await kb_helper._repair_and_translate_chunk_with_retry(
+        "原文", model, nullcontext(),
+    ) == ["清洗结果"]
+    assert "FORMAT ERROR" in model.text_chat.await_args_list[1].kwargs["prompt"]
+
+
+async def test_cleaning_without_provider_fails_fast():
+    helper = object.__new__(kb_helper.KBHelper)
+    with pytest.raises(KnowledgeBaseUploadError) as outcome:
+        await helper._clean_and_rechunk_content(
+            "正文", enable_cleaning=True, cleaning_provider_id=None,
+        )
+    assert outcome.value.stage == "cleaning"
+    assert "未指定清洗模型" in str(outcome.value)
+
+
+async def test_cleaning_cancels_pending_chunks_after_failure(monkeypatch):
+    class Cleaner:
+        async def text_chat(self, prompt, system_prompt, **kwargs):
+            return SimpleNamespace(completion_text="<repaired_text>ok</repaired_text>")
+
+    helper = object.__new__(kb_helper.KBHelper)
+    helper.prov_mgr = SimpleNamespace(
+        get_provider_by_id=AsyncMock(return_value=Cleaner())
+    )
+
+    async def fake_chunk_upload(chunker, text, **kwargs):
+        return ["first", "second"]
+
+    async def inline_run_worker(_runner, operation, *args, **kwargs):
+        result = operation(*args, **kwargs)
+        if asyncio.iscoroutine(result):
+            return await result
+        return result
+
+    cancelled = []
+    first = True
+
+    async def fake_repair(chunk, provider, limiter):
+        nonlocal first
+        if first:
+            first = False
+            await asyncio.sleep(0)
+            raise KnowledgeBaseUploadError(stage="cleaning", user_message="first chunk failed")
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.append(chunk)
+            raise
+
+    monkeypatch.setattr(kb_helper, "_chunk_upload", fake_chunk_upload)
+    monkeypatch.setattr(kb_helper, "run_import_worker", inline_run_worker)
+    monkeypatch.setattr(kb_helper, "_repair_and_translate_chunk_with_retry", fake_repair)
+    with pytest.raises(KnowledgeBaseUploadError, match="first chunk failed"):
+        await helper._clean_and_rechunk_content(
+            "正文", enable_cleaning=True, cleaning_provider_id="clean",
+        )
+    assert cancelled == ["second"]
 
 
 def test_web_embedding_failure_does_not_put_provider_input_in_task_or_log_details(
